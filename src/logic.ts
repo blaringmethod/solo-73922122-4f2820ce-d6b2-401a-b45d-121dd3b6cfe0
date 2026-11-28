@@ -13,6 +13,10 @@
  */
 
 export const MAX_HOLES = 12;
+/** 两条边界流水之间最多夹的旧记录数 */
+export const BACKFILL_MAX_BETWEEN = 8;
+/** 一张纸单最多补录的试漏笔数 */
+export const BACKFILL_MAX_ENTRIES = 4;
 
 export type TestResult = 'leak' | 'noleak';
 
@@ -222,4 +226,196 @@ export function correctTest(state: State, id: number, holes: number[], result: T
   const records = state.records.slice();
   records[idx] = rec;
   return commit(state, records, state.nextId);
+}
+
+// ---------------------------------------------------------------------------
+// 纸单补录：在两条旧流水（边界）之间整批插入 1–4 笔试漏，逐套空档枚举可行性
+// ---------------------------------------------------------------------------
+
+/** 纸单上的一笔受测记录（按纸单顺序给出） */
+export interface BackfillEntry {
+  holes: number[];
+  result: TestResult;
+}
+
+/** 一种归属中，单笔纸单对应的垫版本与所在空档 */
+export interface BackfillEntryAttribution {
+  /** 纸单笔序，1 起始 */
+  order: number;
+  holes: number[];
+  result: TestResult;
+  /** 该笔在该插法下约束的垫（孔#版本） */
+  pads: PadRef[];
+  /** 所在空档索引，0 表示紧靠前边界之后 */
+  gap: number;
+}
+
+/** 一种归属（逐笔垫版本签名相同的所有可行插法合并为一种） */
+export interface BackfillGroup {
+  signature: string;
+  /** 该归属的一套代表插法（确认保存时按它的位置整批插入） */
+  representative: { gaps: number[] };
+  /** 逐笔垫版本归属 */
+  entries: BackfillEntryAttribution[];
+  /** 合并出该归属的可行插法数（不同空档但逐笔垫版本相同） */
+  placements: number;
+}
+
+export type BackfillPlan =
+  | { ok: true; groups: BackfillGroup[]; totalFeasible: number; boundaryIds: [number, number] }
+  | { ok: false; error: string };
+
+/** 空档文案：空档 g 位于前边界与后边界之间，g=0 紧靠前边界之后 */
+export function gapLabel(state: State, boundaryA: number, gap: number): string {
+  const idx = state.records.findIndex((r) => r.id === boundaryA);
+  if (gap === 0) return '紧靠前边界之后';
+  const before = state.records[idx + gap];
+  return `#${boundaryA} 之后、#${before.id} 之后`;
+}
+
+/**
+ * 按给定空档序列构造合并后的记录（旧记录编号与先后不变，新记录取 nextId 起）。
+ * 边界之间有 gapCount = between + 1 个空档（0..gapCount-1），
+ * 每个空档后面跟着一条中间旧记录，最后一个空档后面直接是后边界。
+ */
+function buildMergedRecords(
+  state: State,
+  boundaryIdxA: number,
+  boundaryIdxB: number,
+  entries: TestRecord[],
+  gaps: number[],
+): AnyRecord[] {
+  const gapCount = boundaryIdxB - boundaryIdxA; // = between + 1
+  const merged: AnyRecord[] = [];
+  for (let g = 0; g < gapCount; g++) {
+    // 先放该空档里的补录笔，再放它后面的旧记录（最后一次放的就是后边界本身）
+    entries.forEach((entry, i) => {
+      if (gaps[i] === g) merged.push(entry);
+    });
+    merged.push(state.records[boundaryIdxA + 1 + g]);
+  }
+  return [
+    ...state.records.slice(0, boundaryIdxA + 1),
+    ...merged,
+    ...state.records.slice(boundaryIdxB + 1),
+  ];
+}
+
+/**
+ * 枚举纸单补录的全部可行插法，并按「逐笔垫版本」归并归属。
+ *
+ * 边界之间有 gapCount = 中间旧记录数 + 1 个空档（0..gapCount-1），
+ * 纸单按原顺序插入，空档序号非递减，多笔可共用同一空档。
+ */
+export function planBackfill(
+  state: State,
+  boundaryAId: number,
+  boundaryBId: number,
+  rawEntries: BackfillEntry[],
+): BackfillPlan {
+  const idxA = state.records.findIndex((r) => r.id === boundaryAId);
+  const idxB = state.records.findIndex((r) => r.id === boundaryBId);
+  if (idxA < 0) return { ok: false, error: `找不到前边界流水 #${boundaryAId}` };
+  if (idxB < 0) return { ok: false, error: `找不到后边界流水 #${boundaryBId}` };
+  if (idxB <= idxA) return { ok: false, error: '后边界须在前边界之后（按流水先后选择两条）' };
+  const between = idxB - idxA - 1;
+  if (between > BACKFILL_MAX_BETWEEN) {
+    return { ok: false, error: `两条边界之间夹了 ${between} 条旧记录，最多允许 ${BACKFILL_MAX_BETWEEN} 条` };
+  }
+  if (!Array.isArray(rawEntries) || rawEntries.length < 1 || rawEntries.length > BACKFILL_MAX_ENTRIES) {
+    return { ok: false, error: `纸单补录须为 1–${BACKFILL_MAX_ENTRIES} 笔试漏` };
+  }
+
+  let entries: TestRecord[];
+  try {
+    entries = rawEntries.map((e) => ({
+      kind: 'test' as const,
+      id: -1,
+      holes: normalizeHoles(state, e.holes),
+      result: e.result,
+    }));
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+
+  const gapCount = between + 1;
+  const groups: BackfillGroup[] = [];
+  const bySignature = new Map<string, BackfillGroup>();
+  let totalFeasible = 0;
+
+  const evaluate = (gaps: number[]): void => {
+    const withIds: TestRecord[] = entries.map((e, i) => ({ ...e, id: state.nextId + i }));
+    const merged = buildMergedRecords(state, idxA, idxB, withIds, gaps);
+    const analysis = analyze({ ...state, records: merged, nextId: state.nextId + entries.length });
+    if (analysis.contradiction) return;
+    totalFeasible += 1;
+
+    const attr: BackfillEntryAttribution[] = withIds.map((rec, i) => ({
+      order: i + 1,
+      holes: rec.holes,
+      result: rec.result,
+      pads: analysis.testPads.get(rec.id) ?? [],
+      gap: gaps[i],
+    }));
+    const signature = attr.map((a) => a.pads.map(padKey).join(',')).join('|');
+    const existing = bySignature.get(signature);
+    if (existing) {
+      existing.placements += 1;
+      return;
+    }
+    const group: BackfillGroup = {
+      signature,
+      representative: { gaps: gaps.slice() },
+      entries: attr,
+      placements: 1,
+    };
+    bySignature.set(signature, group);
+    groups.push(group);
+  };
+
+  // 枚举非递减空档序列 g1 <= g2 <= ... <= gn，每项取值 0..gapCount-1
+  const seq: number[] = [];
+  const enumerate = (pos: number, minGap: number): void => {
+    if (pos === entries.length) {
+      evaluate(seq);
+      return;
+    }
+    for (let g = minGap; g < gapCount; g++) {
+      seq.push(g);
+      enumerate(pos + 1, g);
+      seq.pop();
+    }
+  };
+  enumerate(0, 0);
+
+  return { ok: true, groups, totalFeasible, boundaryIds: [boundaryAId, boundaryBId] };
+}
+
+/**
+ * 按一套可行空档位置整批保存补录。
+ * 旧记录编号与先后照旧；新记录编号接 nextId。无矛盾才落库。
+ */
+export function applyBackfill(
+  state: State,
+  boundaryAId: number,
+  boundaryBId: number,
+  rawEntries: BackfillEntry[],
+  gaps: number[],
+): MutationResult {
+  const idxA = state.records.findIndex((r) => r.id === boundaryAId);
+  const idxB = state.records.findIndex((r) => r.id === boundaryBId);
+  if (idxA < 0 || idxB < 0 || idxB <= idxA) throw new Error('边界流水无效，请重新核对');
+  if (gaps.length !== rawEntries.length) throw new Error('插法与纸单笔数不一致');
+  const gapCount = idxB - idxA; // 空档数 = 中间旧记录数 + 1
+  if (gaps.some((g, i) => g < 0 || g > gapCount - 1 || (i > 0 && g < gaps[i - 1]))) {
+    throw new Error('插法空档无效，须保持纸单顺序');
+  }
+  const entries: TestRecord[] = rawEntries.map((e, i) => ({
+    kind: 'test',
+    id: state.nextId + i,
+    holes: normalizeHoles(state, e.holes),
+    result: e.result,
+  }));
+  const merged = buildMergedRecords(state, idxA, idxB, entries, gaps);
+  return commit(state, merged, state.nextId + entries.length);
 }

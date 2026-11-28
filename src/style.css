@@ -248,3 +248,67 @@ footer {
   font-size: 0.85rem;
   text-align: center;
 }
+
+/* 纸单补录 */
+.bf-boundaries {
+  margin-bottom: 12px;
+}
+
+.bf-row {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 0 0 10px;
+}
+
+.bf-row legend {
+  font-weight: 600;
+  color: var(--accent);
+  padding: 0 6px;
+  font-size: 0.92rem;
+}
+
+.bf-group {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 8px 0;
+  background: #fff;
+  text-align: left;
+}
+
+.bf-group h4 {
+  margin: 0 0 6px;
+  font-size: 0.95rem;
+}
+
+.bf-group ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.bf-stale {
+  border-color: var(--leak);
+  background: #fdf3f2;
+}
+
+.bf-unique {
+  border-color: var(--clean);
+  background: #f1f8f3;
+}
+
+.bf-multi {
+  border-color: #e8d27a;
+}
+
+#bf-confirm {
+  margin-top: 8px;
+  border-color: var(--clean);
+  color: var(--clean);
+  font-weight: 600;
+}
+
+#bf-confirm:hover {
+  background: var(--clean);
+  color: #fff;
+}

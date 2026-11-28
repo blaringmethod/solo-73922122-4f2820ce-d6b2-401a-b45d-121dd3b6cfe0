@@ -1,13 +1,19 @@
 import {
+  BACKFILL_MAX_ENTRIES,
   MAX_HOLES,
   STATUS_LABEL,
   addReplacement,
   addTest,
   analyze,
+  applyBackfill,
   correctTest,
   createState,
+  gapLabel,
+  planBackfill,
   type Analysis,
   type AnyRecord,
+  type BackfillEntry,
+  type BackfillGroup,
   type Contradiction,
   type MutationResult,
   type PadRef,
@@ -17,6 +23,23 @@ import {
 } from './logic';
 
 const STORAGE_KEY = 'woodwind-leak-state-v1';
+const BACKFILL_ROWS = BACKFILL_MAX_ENTRIES;
+
+interface BackfillRow {
+  holes: number[];
+  result: TestResult;
+}
+
+interface BackfillDraft {
+  boundaryAId: number | '';
+  boundaryBId: number | '';
+  rows: BackfillRow[];
+  /** 最近一次核对结果；流水发生改动后置为 null，要求重新核对 */
+  plan: Extract<ReturnType<typeof planBackfill>, { ok: true }> | null;
+  /** 核对时的流水快照签名；与当前不一致说明核对后流水又被改动 */
+  signature: string | null;
+  stale: boolean;
+}
 
 interface Ui {
   state: State;
@@ -27,11 +50,29 @@ interface Ui {
   confirming: 'reset' | 'clear' | 'demo' | null;
   /** 登记下拉框当前选中的孔数（重渲染不丢失用户选择） */
   holeCountChoice: number;
+  /** 纸单补录表单（核对/保存期间都保留） */
+  backfill: BackfillDraft;
 }
 
 const fmtHoles = (holes: number[]): string => holes.join('、');
 const fmtPads = (pads: PadRef[]): string => pads.map((p) => `${p.hole}#${p.version}`).join('、');
 const resultLabel = (r: TestResult): string => (r === 'leak' ? '报漏' : '报不漏');
+
+/** 流水快照签名：记录顺序与内容变化都会变，用于判定补录核对是否过期 */
+function stateSignature(s: State): string {
+  return JSON.stringify({ holeCount: s.holeCount, nextId: s.nextId, records: s.records });
+}
+
+function emptyBackfillDraft(): BackfillDraft {
+  return {
+    boundaryAId: '',
+    boundaryBId: '',
+    rows: Array.from({ length: BACKFILL_ROWS }, () => ({ holes: [], result: 'leak' })),
+    plan: null,
+    signature: null,
+    stale: false,
+  };
+}
 
 function load(): State | null {
   try {
@@ -56,10 +97,18 @@ export function createApp(root: HTMLElement): { getState: () => State } {
     message: null,
     confirming: null,
     holeCountChoice: initial.holeCount,
+    backfill: emptyBackfillDraft(),
   };
 
   function persist(): void {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(ui.state));
+  }
+
+  /** 本页流水发生改动后，补录核对结论作废（表单保留），须重新核对才能确认 */
+  function invalidateBackfill(): void {
+    if (ui.backfill.plan) ui.backfill.stale = true;
+    ui.backfill.plan = null;
+    ui.backfill.signature = null;
   }
 
   /** 所有改动统一走这里：成功则落库重渲染，矛盾则保留原状并展示证据 */
@@ -74,6 +123,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
         ui.message = null;
         ui.editingId = null;
         persist();
+        invalidateBackfill();
       } else {
         ui.conflict = r.conflict;
         ui.message = null;
@@ -110,6 +160,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
     ui.message = '已载入演示数据：含报漏、报不漏、换垫，可继续试漏或更正。';
     ui.confirming = null;
     ui.holeCountChoice = s.holeCount;
+    ui.backfill = emptyBackfillDraft();
     persist();
     render();
   }
@@ -205,6 +256,120 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       </section>`;
   }
 
+  // ---------- 纸单补录 ----------
+
+  function recordOptions(selected: number | ''): string {
+    const opts = ['<option value="">请选择流水编号…</option>'];
+    for (const rec of ui.state.records) {
+      const label =
+        rec.kind === 'replace'
+          ? `#${rec.id} 换垫（孔 ${rec.hole}）`
+          : `#${rec.id} 试漏（${fmtHoles(rec.holes)}，${resultLabel(rec.result)}）`;
+      opts.push(`<option value="${rec.id}"${rec.id === selected ? ' selected' : ''}>${label}</option>`);
+    }
+    return opts.join('');
+  }
+
+  function backfillHolePicker(rowIdx: number, checked: Set<number>): string {
+    const boxes: string[] = [];
+    for (let h = 1; h <= ui.state.holeCount; h++) {
+      const c = checked.has(h) ? ' checked' : '';
+      boxes.push(
+        `<label class="hole-opt"><input type="checkbox" name="bf-hole-${rowIdx}" value="${h}"${c}/> 孔 ${h}</label>`,
+      );
+    }
+    return boxes.join('');
+  }
+
+  function renderBackfillRows(): string {
+    return ui.backfill.rows
+      .map((row, i) => {
+        const checked = new Set(row.holes);
+        return `
+          <fieldset class="bf-row" data-row="${i}">
+            <legend>纸单第 ${i + 1} 笔${i === 0 ? '（至少填写一笔，按纸单顺序连续填写）' : ''}</legend>
+            <div class="hole-picker">${backfillHolePicker(i, checked)}</div>
+            <div class="result-picker">
+              <label><input type="radio" name="bf-result-${i}" value="leak"${row.result === 'leak' ? ' checked' : ''}/> 报漏</label>
+              <label><input type="radio" name="bf-result-${i}" value="noleak"${row.result === 'noleak' ? ' checked' : ''}/> 报不漏</label>
+            </div>
+          </fieldset>`;
+      })
+      .join('');
+  }
+
+  function renderBackfillGroup(group: BackfillGroup, title: string): string {
+    const aId = ui.backfill.boundaryAId as number;
+    const lines = group.entries
+      .map((a) => {
+        const gapText = gapLabel(ui.state, aId, a.gap);
+        return `
+          <li>第 ${a.order} 笔：受测孔 ${fmtHoles(a.holes)}（${resultLabel(a.result)}）
+            ｜对应垫 ${fmtPads(a.pads)}｜空档：${gapText}</li>`;
+      })
+      .join('');
+    const extra = group.placements > 1 ? `（同归属共 ${group.placements} 套可行位置，展示其中一套）` : '';
+    return `
+      <div class="bf-group">
+        <h4>${title}${extra}</h4>
+        <ul>${lines}</ul>
+      </div>`;
+  }
+
+  function renderBackfillResult(): string {
+    const bf = ui.backfill;
+    if (bf.stale) {
+      return `
+        <div class="message bf-stale" id="bf-stale-note">
+          核对之后本页流水又保存过改动，补录表单已保留；请重新核对后才能确认。
+        </div>`;
+    }
+    if (!bf.plan) return '';
+    const groups = bf.plan.groups;
+    if (groups.length === 0) {
+      return `
+        <div class="message bf-none" id="bf-result">
+          无解：边界内所有插法都会与全部旧记录产生矛盾，原流水保持不变。
+        </div>`;
+    }
+    if (groups.length > 1) {
+      const shown = groups.slice(0, 2);
+      return `
+        <div class="message bf-multi" id="bf-result">
+          存在 ${groups.length} 种归属（逐笔垫版本不同），不能确认补录；下面列出两套可行的逐笔归属，原流水保持不变。
+          ${shown.map((g, i) => renderBackfillGroup(g, `归属 ${i + 1}`)).join('')}
+        </div>`;
+    }
+    const g = groups[0];
+    return `
+      <div class="message bf-unique" id="bf-result">
+        恰好一种归属，可以确认补录（可行位置 ${g.placements} 套，按其中一套整批保存；旧记录编号与先后不变）。
+        ${renderBackfillGroup(g, '唯一归属')}
+        <button type="button" id="bf-confirm">确认并整批保存</button>
+      </div>`;
+  }
+
+  function renderBackfillPanel(): string {
+    const bf = ui.backfill;
+    const disabled = ui.state.records.length < 2 ? ' disabled' : '';
+    return `
+      <section class="panel" id="backfill-panel">
+        <h2>纸单补录（整批插入两条旧流水之间）</h2>
+        <p class="sub">选择前后两条旧流水作边界（中间最多夹 8 条旧记录），按纸单顺序填 1–4 笔试漏；先核对可行插法，恰好一种归属才允许确认。</p>
+        <div class="row bf-boundaries">
+          <label>前边界
+            <select id="bf-boundary-a"${disabled}>${recordOptions(bf.boundaryAId)}</select>
+          </label>
+          <label>后边界
+            <select id="bf-boundary-b"${disabled}>${recordOptions(bf.boundaryBId)}</select>
+          </label>
+          <button type="button" id="bf-check"${disabled}>核对可行插法</button>
+        </div>
+        ${renderBackfillRows()}
+        <div id="bf-plan-out">${renderBackfillResult()}</div>
+      </section>`;
+  }
+
   function render(): void {
     const s = ui.state;
     const holeOptions = Array.from({ length: MAX_HOLES }, (_, i) => i + 1)
@@ -259,6 +424,8 @@ export function createApp(root: HTMLElement): { getState: () => State } {
         </form>
       </section>
 
+      ${renderBackfillPanel()}
+
       <section class="panel">
         <h2>记录（按时间顺序，共 ${s.records.length} 条）</h2>
         ${s.records.length === 0 ? '<p class="empty">暂无记录。</p>' : `<ol class="records">${s.records.map(renderRecord).join('')}</ol>`}
@@ -298,6 +465,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       ui.message = `已登记 ${count} 孔乐器。`;
       ui.confirming = null;
       ui.holeCountChoice = count;
+      ui.backfill = emptyBackfillDraft();
       persist();
       render();
     });
@@ -316,6 +484,7 @@ export function createApp(root: HTMLElement): { getState: () => State } {
       ui.message = '记录已清空。';
       ui.confirming = null;
       ui.holeCountChoice = ui.state.holeCount;
+      ui.backfill = emptyBackfillDraft();
       persist();
       render();
     });
@@ -369,6 +538,143 @@ export function createApp(root: HTMLElement): { getState: () => State } {
         ui.editingId = null;
         render();
       });
+    });
+
+    // ---------- 纸单补录 ----------
+
+    function readRow(rowIdx: number): BackfillRow {
+      const fieldset = root.querySelector<HTMLFieldSetElement>(`.bf-row[data-row="${rowIdx}"]`)!;
+      const holes = Array.from(
+        fieldset.querySelectorAll<HTMLInputElement>(`input[name="bf-hole-${rowIdx}"]:checked`),
+      ).map((i) => Number(i.value));
+      const result = (fieldset.querySelector<HTMLInputElement>(`input[name="bf-result-${rowIdx}"]:checked`)?.value ??
+        'leak') as TestResult;
+      return { holes, result };
+    }
+
+    /** 收集连续填写的纸单笔：遇到第一行空行即截止，其后必须也为空 */
+    function collectEntries(): { entries: BackfillEntry[]; error: string | null } {
+      const rows = ui.backfill.rows.map((_, i) => readRow(i));
+      const filled = rows.filter((r) => r.holes.length > 0);
+      if (filled.length === 0) return { entries: [], error: '请按纸单顺序至少填写一笔受测孔与结果' };
+      const firstEmpty = rows.findIndex((r) => r.holes.length === 0);
+      if (firstEmpty >= 0 && rows.slice(firstEmpty).some((r) => r.holes.length > 0)) {
+        return { entries: [], error: '纸单须按顺序连续填写，不能中间留空行' };
+      }
+      return { entries: rows.slice(0, firstEmpty < 0 ? rows.length : firstEmpty), error: null };
+    }
+
+    root.querySelector<HTMLSelectElement>('#bf-boundary-a')?.addEventListener('change', (e) => {
+      const v = (e.currentTarget as HTMLSelectElement).value;
+      ui.backfill.boundaryAId = v === '' ? '' : Number(v);
+      ui.backfill.plan = null;
+      ui.backfill.stale = false;
+      render();
+    });
+
+    root.querySelector<HTMLSelectElement>('#bf-boundary-b')?.addEventListener('change', (e) => {
+      const v = (e.currentTarget as HTMLSelectElement).value;
+      ui.backfill.boundaryBId = v === '' ? '' : Number(v);
+      ui.backfill.plan = null;
+      ui.backfill.stale = false;
+      render();
+    });
+
+    // 表单任何改动都使旧核对作废（表单内容本身保留）
+    root.querySelectorAll<HTMLFieldSetElement>('.bf-row').forEach((fieldset) => {
+      fieldset.addEventListener('change', () => {
+        const rowIdx = Number(fieldset.dataset.row);
+        ui.backfill.rows[rowIdx] = readRow(rowIdx);
+        ui.backfill.plan = null;
+        ui.backfill.stale = false;
+      });
+    });
+
+    root.querySelector<HTMLButtonElement>('#bf-check')?.addEventListener('click', () => {
+      const bf = ui.backfill;
+      if (bf.boundaryAId === '' || bf.boundaryBId === '') {
+        ui.message = '请先选择前后两条边界流水。';
+        render();
+        return;
+      }
+      const { entries, error } = collectEntries();
+      if (error) {
+        ui.message = error;
+        render();
+        return;
+      }
+      const plan = planBackfill(ui.state, bf.boundaryAId as number, bf.boundaryBId as number, entries);
+      if (!plan.ok) {
+        ui.message = `无法核对：${plan.error}`;
+        render();
+        return;
+      }
+      bf.plan = plan;
+      bf.signature = stateSignature(ui.state);
+      bf.stale = false;
+      ui.message = null;
+      render();
+    });
+
+    root.querySelector<HTMLButtonElement>('#bf-confirm')?.addEventListener('click', () => {
+      const bf = ui.backfill;
+      // 核对后本页又保存过流水改动：表单保留，必须重新核对
+      if (bf.stale || !bf.plan || bf.signature !== stateSignature(ui.state)) {
+        bf.plan = null;
+        bf.signature = null;
+        bf.stale = true;
+        ui.message = '流水在核对后发生过改动，请重新核对后再确认。';
+        render();
+        return;
+      }
+      if (bf.plan.groups.length !== 1) {
+        ui.message = '仅在恰好一种归属时允许确认，请重新核对。';
+        render();
+        return;
+      }
+      const { entries, error } = collectEntries();
+      if (error) {
+        ui.message = error;
+        render();
+        return;
+      }
+      const gaps = bf.plan.groups[0].representative.gaps;
+      let r: MutationResult;
+      try {
+        r = applyBackfill(
+          ui.state,
+          bf.boundaryAId as number,
+          bf.boundaryBId as number,
+          entries,
+          gaps,
+        );
+      } catch (e) {
+        ui.message = `补录未保存：${(e as Error).message}；原流水与表单已保留。`;
+        render();
+        return;
+      }
+      if (!r.ok) {
+        // 整批试算矛盾：保留原流水与表单
+        ui.conflict = r.conflict;
+        ui.message = '补录未保存：整批插入后与历史记录矛盾，已保留原流水和补录表单。';
+        render();
+        return;
+      }
+      // 先落库：写入失败则原流水与表单都保留（内存状态也不替换）
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(r.state));
+      } catch (e) {
+        ui.message = `写入失败：${(e as Error).message}；原流水与补录表单已保留。`;
+        render();
+        return;
+      }
+      ui.state = r.state;
+      ui.analysis = r.analysis;
+      const savedCount = entries.length;
+      ui.backfill = emptyBackfillDraft();
+      ui.conflict = null;
+      ui.message = `补录成功：已按唯一归属整批插入 ${savedCount} 笔试漏，旧记录编号与先后不变，在用垫结论已重算。`;
+      render();
     });
 
     root.querySelector<HTMLButtonElement>('#dismiss-conflict')?.addEventListener('click', () => {
